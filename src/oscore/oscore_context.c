@@ -61,6 +61,13 @@ static coap_str_const_t coap_str_const_key = COAP_DEFINE_STR_CONST("Key");
 static coap_str_const_t coap_str_const_iv = COAP_DEFINE_STR_CONST("IV");
 static coap_str_const_t coap_str_const_bad = COAP_DEFINE_STR_CONST("BAD");
 
+/*
+ * Worst case CBOR overhead of a HKDF info: the array header plus a header of
+ * up to 9 bytes for each of the (at most 5) elements.  The byte and text
+ * strings that go into the info are added on top of this.
+ */
+#define OSCORE_INFO_CBOR_OVERHEAD (1 + 5 * 9)
+
 static size_t
 compose_info(uint8_t *buffer,
              size_t buf_size,
@@ -97,11 +104,17 @@ oscore_derive_keystream(oscore_ctx_t *osc_ctx,
                         size_t cs_size,
                         uint8_t *keystream,
                         size_t keystream_size) {
-  uint8_t info_buffer[80];
+  size_t rem_size = OSCORE_INFO_CBOR_OVERHEAD +
+                    (sender_id ? sender_id->length : 0) +
+                    (id_context ? id_context->length : 0);
+  uint8_t *info_buffer = coap_malloc_type(COAP_STRING, rem_size);
   uint8_t *buffer = info_buffer;
   size_t info_len = 0;
-  size_t rem_size = sizeof(info_buffer);
   uint8_t type = coap_request ? CBOR_TRUE : CBOR_FALSE;
+  int ret = 0;
+
+  if (info_buffer == NULL)
+    return 0;
 
   /* [id, id_context, type, L] */
   if (!oscore_cbor_put_array(&buffer, &rem_size, 4, &info_len) ||
@@ -111,15 +124,19 @@ oscore_derive_keystream(oscore_ctx_t *osc_ctx,
                              id_context ? id_context->length : 0, &info_len) ||
       !oscore_cbor_put_simple_value(&buffer, &rem_size, type, &info_len) ||
       !oscore_cbor_put_unsigned(&buffer, &rem_size, cs_size, &info_len))
-    return 0;
+    goto done;
 
-  return oscore_hkdf(osc_ctx->hkdf_alg,
-                     &cose->partial_iv,
-                     osc_ctx->sign_enc_key,
-                     info_buffer,
-                     info_len,
-                     keystream,
-                     keystream_size);
+  ret = oscore_hkdf(osc_ctx->hkdf_alg,
+                    &cose->partial_iv,
+                    osc_ctx->sign_enc_key,
+                    info_buffer,
+                    info_len,
+                    keystream,
+                    keystream_size);
+
+done:
+  coap_free_type(COAP_STRING, info_buffer);
+  return ret;
 }
 #endif /* COAP_OSCORE_GROUP_SUPPORT */
 
@@ -610,25 +627,31 @@ oscore_build_key(oscore_ctx_t *osc_ctx,
                  coap_bin_const_t *id,
                  coap_str_const_t *type,
                  size_t out_len) {
-  uint8_t info_buffer[80];
+  size_t info_size = OSCORE_INFO_CBOR_OVERHEAD + (id ? id->length : 0) +
+                     (osc_ctx->id_context ? osc_ctx->id_context->length : 0) +
+                     type->length;
   size_t info_len;
   coap_bin_const_t *hkdf = NULL;
-  uint8_t *hkdf_tmp = coap_malloc_type(COAP_STRING, out_len);
+  uint8_t *info_buffer = coap_malloc_type(COAP_STRING, info_size);
+  uint8_t *hkdf_tmp;
 
-  if (hkdf_tmp == NULL)
+  if (info_buffer == NULL)
     return NULL;
+  hkdf_tmp = coap_malloc_type(COAP_STRING, out_len);
+  if (hkdf_tmp == NULL) {
+    coap_free_type(COAP_STRING, info_buffer);
+    return NULL;
+  }
 
   info_len = compose_info(info_buffer,
-                          sizeof(info_buffer),
+                          info_size,
                           aead_alg,
                           id,
                           osc_ctx->id_context,
                           type,
                           out_len);
-  if (info_len == 0 || info_len > sizeof(info_buffer)) {
-    coap_free_type(COAP_STRING, hkdf_tmp);
-    return NULL;
-  }
+  if (info_len == 0)
+    goto done;
 
   /* If this fails, hkdf_tmp has not been set and must not be used as a key */
   if (oscore_hkdf(osc_ctx->hkdf_alg,
@@ -639,7 +662,10 @@ oscore_build_key(oscore_ctx_t *osc_ctx,
                   hkdf_tmp,
                   out_len))
     hkdf = coap_new_bin_const(hkdf_tmp, out_len);
+
+done:
   coap_free_type(COAP_STRING, hkdf_tmp);
+  coap_free_type(COAP_STRING, info_buffer);
   return hkdf;
 }
 
